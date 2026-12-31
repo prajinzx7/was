@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'api_service.dart';
 
 void main() {
   runApp(const CampusBitesApp());
@@ -126,8 +127,13 @@ class _CanteenHomePageState extends State<CanteenHomePage> {
   double _accountBalance = 250.0;
   String _searchQuery = '';
   String _selectedCategory = 'All';
+  bool _isPlacingOrder = false;
 
   final Map<String, int> _cartQty = {};
+
+  final TextEditingController _studentNameCtrl =
+  TextEditingController(text: 'Guest Student');
+  final TextEditingController _rollNoCtrl = TextEditingController();
 
   final TextEditingController _staffNameCtrl = TextEditingController();
   final TextEditingController _staffDeptCtrl = TextEditingController();
@@ -182,6 +188,8 @@ class _CanteenHomePageState extends State<CanteenHomePage> {
 
   @override
   void dispose() {
+    _studentNameCtrl.dispose();
+    _rollNoCtrl.dispose();
     _staffNameCtrl.dispose();
     _staffDeptCtrl.dispose();
     _locationController.dispose();
@@ -308,23 +316,60 @@ class _CanteenHomePageState extends State<CanteenHomePage> {
     });
   }
 
-  void _placeOrder({required String orderedBy, required String roleLabel}) {
+  Future<void> _placeOrder({required String orderedBy, required String roleLabel}) async {
+    if (_isPlacingOrder) return;
     if (_cartQty.isEmpty) {
       _showMsg('Pick an item first');
       return;
     }
+
     final total = _cartTotal;
     if (roleLabel == 'Student' && _accountBalance < total) {
       _showMsg('Low account balance to place this order');
       return;
     }
 
+    final String typedName = _studentNameCtrl.text.trim();
+    final String rollNo = _rollNoCtrl.text.trim();
+    final String finalCustomer = roleLabel == 'Student'
+        ? (typedName.isEmpty ? 'Guest Student' : typedName)
+        : orderedBy;
+    final String displayCustomer =
+    (roleLabel == 'Student' && rollNo.isNotEmpty) ? '$finalCustomer ($rollNo)' : finalCustomer;
+
+    final itemsPayload = [];
     final lines = <String>[];
+    for (final entry in _cartQty.entries) {
+      final item = _menu.firstWhere((m) => m.id == entry.key);
+      itemsPayload.add({
+        'id': item.id,
+        'name': item.name,
+        'qty': entry.value,
+        'price': item.price,
+      });
+      lines.add('${item.name} x${entry.value}');
+    }
+
+    setState(() => _isPlacingOrder = true);
+    bool apiSucceeded = false;
+
+    try {
+      await ApiService.createOrder(
+        orderedBy: finalCustomer,
+        rollNo: roleLabel == 'Student' && rollNo.isNotEmpty ? rollNo : null,
+        role: roleLabel,
+        items: itemsPayload,
+        total: total,
+      );
+      apiSucceeded = true;
+    } catch (_) {
+      apiSucceeded = false;
+    }
+
     setState(() {
       for (final entry in _cartQty.entries) {
         final item = _menu.firstWhere((m) => m.id == entry.key);
         item.stock = (item.stock - entry.value).clamp(0, 999);
-        lines.add('${item.name} x${entry.value}');
       }
       if (roleLabel == 'Student') {
         _accountBalance -= total;
@@ -333,7 +378,7 @@ class _CanteenHomePageState extends State<CanteenHomePage> {
         0,
         OrderRecord(
           id: 'CB-${101 + _orders.length}',
-          orderedBy: orderedBy,
+          orderedBy: displayCustomer,
           roleLabel: roleLabel,
           summaryLines: lines,
           total: total,
@@ -341,8 +386,14 @@ class _CanteenHomePageState extends State<CanteenHomePage> {
         ),
       );
       _cartQty.clear();
+      _isPlacingOrder = false;
     });
-    _showMsg('Order placed by $orderedBy! Admin queue updated.');
+
+    if (apiSucceeded) {
+      _showMsg('Order placed by $displayCustomer (synced with API)!');
+    } else {
+      _showMsg('Order placed by $displayCustomer (local fallback — check API).');
+    }
   }
 
   void _cancelOrder(OrderRecord order) {
@@ -872,6 +923,32 @@ class _CanteenHomePageState extends State<CanteenHomePage> {
               ],
             ),
             const SizedBox(height: 12),
+            if (roleLabel == 'Student') ...[
+              TextField(
+                controller: _studentNameCtrl,
+                decoration: InputDecoration(
+                  labelText: 'Student Name',
+                  hintText: 'Enter student name',
+                  isDense: true,
+                  filled: true,
+                  fillColor: const Color(0xFFF4FAF6),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _rollNoCtrl,
+                decoration: InputDecoration(
+                  labelText: 'Roll No. (optional)',
+                  hintText: 'e.g. 23CS045',
+                  isDense: true,
+                  filled: true,
+                  fillColor: const Color(0xFFF4FAF6),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
@@ -881,9 +958,14 @@ class _CanteenHomePageState extends State<CanteenHomePage> {
                   padding: const EdgeInsets.symmetric(vertical: 14),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                 ),
-                onPressed: () => _placeOrder(orderedBy: orderedBy, roleLabel: roleLabel),
+                onPressed: _isPlacingOrder
+                    ? null
+                    : () => _placeOrder(orderedBy: orderedBy, roleLabel: roleLabel),
                 icon: const Icon(Icons.check_rounded),
-                label: const Text('Place Order', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                label: Text(
+                  _isPlacingOrder ? 'Placing Order...' : 'Place Order',
+                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+                ),
               ),
             ),
           ],
@@ -896,102 +978,106 @@ class _CanteenHomePageState extends State<CanteenHomePage> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 880;
-        final menuColumn = _buildMenuBrowser(orderedBy: 'Vizhi', roleLabel: 'Student');
+        final menuColumn = _buildMenuBrowser(orderedBy: 'Student', roleLabel: 'Student');
 
-        final sideColumn = Column(
-          children: [
-            _buildTrayCard(orderedBy: 'Vizhi', roleLabel: 'Student'),
-            const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(18),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _sectionHeader('Live Staff Locations', Icons.location_on_rounded),
-                    const SizedBox(height: 12),
-                    ..._staffList.map(
-                          (s) => Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: Row(
-                          children: [
-                            CircleAvatar(
-                              radius: 17,
-                              backgroundColor: _sageSoft,
-                              child: const Icon(Icons.person_pin_circle_rounded, size: 19, color: _sageAccent),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text('${s.name} (${s.department})', style: const TextStyle(fontWeight: FontWeight.w800, color: _forestInk)),
-                                  Text('${s.statusChip} • ${s.locationText}', style: const TextStyle(fontSize: 12, color: _mutedInk, fontWeight: FontWeight.w600)),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Expanded(
-              child: Card(
+        final sideColumn = SingleChildScrollView(
+          child: Column(
+            children: [
+              _buildTrayCard(orderedBy: 'Student', roleLabel: 'Student'),
+              const SizedBox(height: 12),
+              Card(
                 child: Padding(
                   padding: const EdgeInsets.all(18),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      _sectionHeader('My Orders', Icons.receipt_long_rounded),
-                      const SizedBox(height: 8),
-                      Expanded(
-                        child: _orders.isEmpty
-                            ? const Center(child: Text('No orders yet.', style: TextStyle(color: _mutedInk)))
-                            : ListView.builder(
-                          itemCount: _orders.length,
-                          itemBuilder: (context, i) {
-                            final o = _orders[i];
-                            return ListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: Text('${o.id} • Rs ${o.total.toStringAsFixed(0)}', style: const TextStyle(color: _forestInk, fontWeight: FontWeight.w800)),
-                              subtitle: Text('${o.orderedBy} (${o.roleLabel})\n${o.summaryLines.join(', ')}', style: const TextStyle(color: _mutedInk, fontWeight: FontWeight.w600)),
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Chip(
-                                    avatar: Icon(_statusIcon(o.status), size: 15, color: _statusColor(o.status)),
-                                    label: Text(
-                                      o.status.name.toUpperCase(),
-                                      style: TextStyle(color: _statusColor(o.status), fontSize: 11, fontWeight: FontWeight.w800),
-                                    ),
-                                  ),
-                                  if (o.status == OrderStatus.placed)
-                                    TextButton(
-                                      onPressed: () => _cancelOrder(o),
-                                      child: const Text('Cancel'),
-                                    ),
-                                ],
+                      _sectionHeader('Live Staff Locations', Icons.location_on_rounded),
+                      const SizedBox(height: 12),
+                      ..._staffList.map(
+                            (s) => Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Row(
+                            children: [
+                              CircleAvatar(
+                                radius: 17,
+                                backgroundColor: _sageSoft,
+                                child: const Icon(Icons.person_pin_circle_rounded, size: 19, color: _sageAccent),
                               ),
-                            );
-                          },
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('${s.name} (${s.department})', style: const TextStyle(fontWeight: FontWeight.w800, color: _forestInk)),
+                                    Text('${s.statusChip} • ${s.locationText}', style: const TextStyle(fontSize: 12, color: _mutedInk, fontWeight: FontWeight.w600)),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ],
                   ),
                 ),
               ),
-            ),
-          ],
+              const SizedBox(height: 12),
+              SizedBox(
+                height: 240,
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(18),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _sectionHeader('My Orders', Icons.receipt_long_rounded),
+                        const SizedBox(height: 8),
+                        Expanded(
+                          child: _orders.isEmpty
+                              ? const Center(child: Text('No orders yet.', style: TextStyle(color: _mutedInk)))
+                              : ListView.builder(
+                            itemCount: _orders.length,
+                            itemBuilder: (context, i) {
+                              final o = _orders[i];
+                              return ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: Text('${o.id} • Rs ${o.total.toStringAsFixed(0)}', style: const TextStyle(color: _forestInk, fontWeight: FontWeight.w800)),
+                                subtitle: Text('${o.orderedBy} (${o.roleLabel})\n${o.summaryLines.join(', ')}', style: const TextStyle(color: _mutedInk, fontWeight: FontWeight.w600)),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Chip(
+                                      avatar: Icon(_statusIcon(o.status), size: 15, color: _statusColor(o.status)),
+                                      label: Text(
+                                        o.status.name.toUpperCase(),
+                                        style: TextStyle(color: _statusColor(o.status), fontSize: 11, fontWeight: FontWeight.w800),
+                                      ),
+                                    ),
+                                    if (o.status == OrderStatus.placed)
+                                      TextButton(
+                                        onPressed: () => _cancelOrder(o),
+                                        child: const Text('Cancel'),
+                                      ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
         );
 
         if (wide) {
           return Padding(
             padding: const EdgeInsets.all(18),
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(flex: 3, child: menuColumn),
                 const SizedBox(width: 18),
